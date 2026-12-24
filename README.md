@@ -68,6 +68,10 @@ install -Dm644 data/shader-desk.desktop ~/.local/share/applications/shader-desk.
 
 ## Changelog
 
+### 1.0.4
+
+Shaders apply again on Hyprland 0.57 with a Lua config. On 0.57 the no-value `hyprctl keyword decoration:screen_shader` probe answers `Not enough arguments` on both config kinds, so a Lua config was detected as legacy, and `hyprctl keyword decoration:screen_shader <path>` then replied `unknown request` with exit 0, which was taken as success. The config kind now comes from `hyprctl status` (`configProvider: lua`), then the keyword probe, then a `hyprland.lua` in the Hyprland config directory. A reply of `unknown request` (or one that points to `eval`) is a failure even when `hyprctl` exits 0; the app and the theme-set hook then try the other request once with the same validated path, and report an error if neither is accepted. The plugin manifest and the `shader-desk` crate are both 1.0.4.
+
 ### 1.0.3
 
 The native compile check no longer writes `shader-desk-check-<pid>.frag` in the shared temp directory. Preview and Save run `glslangValidator` on an exclusively created `.frag` file in a per-user directory (`$XDG_RUNTIME_DIR/shader-desk`, or `~/.cache/shader-desk/compile-check` when that runtime directory is missing or not private). The file is removed when the check finishes. If it cannot be created, Preview and Save show the error. Valid and invalid shaders are still accepted and rejected as before. The plugin manifest and the `shader-desk` crate are both 1.0.3.

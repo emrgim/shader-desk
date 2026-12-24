@@ -125,28 +125,32 @@ fn hypr_mode() -> shader_path::HyprConfigMode {
                 _ => shader_path::HyprConfigMode::Legacy,
             };
         }
-        // No value: Hyprland returns before parseKeyword, so the probe does not change the shader.
-        let out = Command::new("hyprctl").args(["keyword", "decoration:screen_shader"]).output();
-        let Ok(out) = out else { return shader_path::HyprConfigMode::Legacy };
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        shader_path::mode_from_probe(&text)
+        let reply = |args: &[&str]| {
+            Command::new("hyprctl").args(args).output()
+                .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                .unwrap_or_default()
+        };
+        // `status` reports `configProvider` on Hyprland 0.57+. The no-value keyword
+        // probe returns before parseKeyword, so neither call changes the shader.
+        let status = reply(&["status"]);
+        let probe = if shader_path::mode_from_status(&status).is_some() { String::new() } else { reply(&["keyword", "decoration:screen_shader"]) };
+        let config_home = std::env::var("XDG_CONFIG_HOME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{}/.config", home()));
+        let lua_file = Path::new(&config_home).join("hypr/hyprland.lua").is_file();
+        shader_path::detect_mode(&status, &probe, lua_file)
     })
 }
 /// Off sets the sticky manual-off flag; any accepted shader clears it.
 /// Refused paths are not sent to hyprctl and do not change the flag.
 fn try_apply(path: &str) -> Result<String, String> {
-    let args = shader_path::screen_shader_argv(path, &roots(), hypr_mode()).map_err(|e| e.to_string())?;
+    shader_path::screen_shader_argv(path, &roots(), hypr_mode()).map_err(|e| e.to_string())?;
     let _ = fs::create_dir_all(format!("{}/.config/shader-desk", home()));
     if path.is_empty() { let _ = fs::write(flag_path(), ""); } else { let _ = fs::remove_file(flag_path()); }
-    // argv only. `hyprctl` is not reached through a shell.
-    let out = Command::new("hyprctl").args(&args).output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!("hyprctl exited {}", out.status));
-    }
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if text.contains("non-legacy") || text.contains("Use eval") {
-        return Err("hyprctl keyword was rejected by the Lua config".into());
-    }
+    // argv only. `hyprctl` is not reached through a shell. An `unknown request`
+    // reply is a failure even though hyprctl exits 0.
+    shader_path::apply_screen_shader(path, &roots(), hypr_mode(), |args| {
+        let out = Command::new("hyprctl").args(args).output().map_err(|e| e.to_string())?;
+        Ok((out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    })?;
     Ok(current())
 }
 fn apply(path: &str) -> String {

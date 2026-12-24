@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "shader-desk"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "gtk4",
  "libadwaita",
