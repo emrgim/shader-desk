@@ -140,14 +140,91 @@ pub enum HyprConfigMode {
     Lua,
 }
 
+impl HyprConfigMode {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Legacy => Self::Lua,
+            Self::Lua => Self::Legacy,
+        }
+    }
+}
+
 /// Map a no-value `hyprctl keyword decoration:screen_shader` probe to a mode.
 /// That probe returns before a value is parsed, so it does not change the shader.
+///
+/// Hyprland 0.57 answers this probe with `Not enough arguments ...` on both
+/// config kinds, so on its own it cannot detect a Lua config. Use
+/// [`detect_mode`], which asks `hyprctl status` first.
 pub fn mode_from_probe(text: &str) -> HyprConfigMode {
     if text.contains("non-legacy") || text.contains("Use eval") {
         HyprConfigMode::Lua
     } else {
         HyprConfigMode::Legacy
     }
+}
+
+/// Read `configProvider: <name>` from `hyprctl status` (Hyprland 0.57+).
+/// `lua` is a Lua config; any other provider is a legacy config. `None` when
+/// the line is absent (older Hyprland, or `status` is not a known request).
+pub fn mode_from_status(text: &str) -> Option<HyprConfigMode> {
+    text.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("configProvider:")?.trim();
+        if value.is_empty() {
+            None
+        } else if value.eq_ignore_ascii_case("lua") {
+            Some(HyprConfigMode::Lua)
+        } else {
+            Some(HyprConfigMode::Legacy)
+        }
+    })
+}
+
+/// Pick the request for `decoration:screen_shader`.
+///
+/// 1. `hyprctl status` reports the config provider: authoritative when present.
+/// 2. The no-value keyword probe names `eval` on configs that say so.
+/// 3. A `hyprland.lua` in the Hyprland config directory is a Lua config.
+///
+/// Only when none of these points at Lua is the config treated as legacy.
+pub fn detect_mode(status: &str, keyword_probe: &str, lua_config_file: bool) -> HyprConfigMode {
+    if let Some(mode) = mode_from_status(status) {
+        return mode;
+    }
+    if mode_from_probe(keyword_probe) == HyprConfigMode::Lua || lua_config_file {
+        return HyprConfigMode::Lua;
+    }
+    HyprConfigMode::Legacy
+}
+
+/// `hyprctl` exits 0 for requests it does not run. A reply that says
+/// `unknown request`, or that names `eval` as the only way in, is a failure
+/// whatever the exit status.
+pub fn hyprctl_rejected(reply: &str) -> bool {
+    reply.contains("unknown request") || reply.contains("non-legacy") || reply.contains("Use eval")
+}
+
+/// Apply `path` with `run` (one `hyprctl` call: argv -> exit success, stdout+stderr).
+///
+/// The detected `mode` is tried first. When `hyprctl` rejects that request
+/// (nonzero exit, or a [`hyprctl_rejected`] reply with exit 0) the other
+/// request is tried once with the same validated path. Returns the mode that
+/// Hyprland accepted, or an error when neither was accepted.
+pub fn apply_screen_shader<F>(path: &str, roots: &[PathBuf], mode: HyprConfigMode, mut run: F) -> Result<HyprConfigMode, String>
+where
+    F: FnMut(&[String]) -> Result<(bool, String), String>,
+{
+    let mut errors = Vec::new();
+    for m in [mode, mode.other()] {
+        let args = screen_shader_argv(path, roots, m).map_err(|e| e.to_string())?;
+        let (ok, reply) = run(&args)?;
+        let reply = reply.trim();
+        if ok && !hyprctl_rejected(reply) {
+            return Ok(m);
+        }
+        let what = if ok { format!("replied {reply:?}") } else { format!("failed: {reply:?}") };
+        errors.push(format!("hyprctl {} {what}", args[0]));
+    }
+    Err(errors.join("; "))
 }
 
 /// Encode `s` as a Lua literal.
@@ -560,6 +637,132 @@ if chunk() ~= os.getenv("EXPECTED") then os.exit(1) end
         let code = recorded.lines().nth(1).unwrap();
         let expected = fs::canonicalize(shaders.join("crt.glsl")).unwrap().to_string_lossy().into_owned();
         assert_eq!(decode_literal(eval_literal(code)).unwrap(), expected);
+    }
+
+    #[test]
+    fn hyprland_0_57_lua_config_is_never_keyword() {
+        // Replies captured from Hyprland 0.57.2 with Omarchy's Lua config.
+        let status = "\nconfigProvider: lua\nbackend: drm\n\n";
+        let probe = "Not enough arguments in '/keyword decoration:screen_shader', expected at least 2";
+        assert_eq!(mode_from_status(status), Some(HyprConfigMode::Lua));
+        assert_eq!(detect_mode(status, probe, false), HyprConfigMode::Lua);
+        assert_eq!(detect_mode(status, probe, true), HyprConfigMode::Lua);
+        // No configProvider line (status unknown): a hyprland.lua still means Lua.
+        assert_eq!(detect_mode("unknown request", probe, true), HyprConfigMode::Lua);
+        assert_eq!(detect_mode("", "keyword can't work with non-legacy parsers. Use eval.", false), HyprConfigMode::Lua);
+        // Legacy stays keyword.
+        assert_eq!(detect_mode("configProvider: hyprlang\n", probe, false), HyprConfigMode::Legacy);
+        assert_eq!(detect_mode("unknown request", "Invalid input: command and value not properly formatted", false), HyprConfigMode::Legacy);
+    }
+
+    #[test]
+    fn unknown_request_with_exit_zero_is_a_failure() {
+        assert!(hyprctl_rejected("unknown request"));
+        assert!(hyprctl_rejected("keyword can't work with non-legacy parsers. Use eval."));
+        assert!(!hyprctl_rejected("ok"));
+        assert!(!hyprctl_rejected(""));
+
+        let dir = Scratch::new();
+        let file = write_shader(dir.path(), "lcd.glsl");
+        let roots = [dir.path().to_path_buf()];
+        let path = file.to_str().unwrap();
+
+        // Hyprland 0.57 + Lua config: keyword exits 0 with "unknown request", eval answers "ok".
+        let mut calls = Vec::new();
+        let got = apply_screen_shader(path, &roots, HyprConfigMode::Legacy, |args| {
+            calls.push(args[0].clone());
+            Ok((true, if args[0] == "eval" { "ok\n".into() } else { "unknown request\n".into() }))
+        });
+        assert_eq!(got, Ok(HyprConfigMode::Lua));
+        assert_eq!(calls, vec!["keyword".to_string(), "eval".to_string()]);
+
+        // Detected Lua: eval only, keyword is never sent.
+        let mut calls = Vec::new();
+        let got = apply_screen_shader(path, &roots, HyprConfigMode::Lua, |args| {
+            calls.push(args[0].clone());
+            Ok((true, if args[0] == "eval" { "ok".into() } else { "unknown request".into() }))
+        });
+        assert_eq!(got, Ok(HyprConfigMode::Lua));
+        assert_eq!(calls, vec!["eval".to_string()]);
+
+        // Every request answered "unknown request" with exit 0: not applied.
+        let got = apply_screen_shader(path, &roots, HyprConfigMode::Legacy, |_| Ok((true, "unknown request".into())));
+        assert!(got.is_err(), "{got:?}");
+        assert!(got.unwrap_err().contains("unknown request"));
+
+        // Legacy config that accepts keyword: unchanged, one call.
+        let mut calls = 0;
+        let got = apply_screen_shader(path, &roots, HyprConfigMode::Legacy, |_| { calls += 1; Ok((true, "ok".into())) });
+        assert_eq!((got, calls), (Ok(HyprConfigMode::Legacy), 1));
+    }
+
+    #[test]
+    fn shell_hook_detects_lua_on_hyprland_0_57_and_fails_on_unknown_request() {
+        let scratch = Scratch::new();
+        let home = scratch.path().join("home");
+        let shaders = home.join(".config/hypr/shaders");
+        write_shader(&shaders, "lcd.glsl");
+        let canon = canon_display(&shaders.join("lcd.glsl"));
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("emrgim-shader-desk-theme-set.sh");
+        let bin = scratch.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // Replies of Hyprland 0.57.2 (Lua config). FAKE_PROVIDER empty = no status line.
+        fs::write(bin.join("hyprctl"), r#"#!/bin/bash
+printf '%s\n' "$*" >> "$HYPRCTL_LOG"
+case $1 in
+  status)
+    if [[ -n ${FAKE_PROVIDER:-} ]]; then printf '\nconfigProvider: %s\nbackend: drm\n\n' "$FAKE_PROVIDER"; else echo 'unknown request'; fi ;;
+  keyword)
+    if (( $# < 3 )); then echo "Not enough arguments in '/keyword $2', expected at least 2"; exit 255; fi
+    echo 'unknown request' ;;
+  eval)
+    if [[ ${FAKE_EVAL:-ok} == ok ]]; then echo ok; else echo 'unknown request'; fi ;;
+  *) echo 'unknown request' ;;
+esac
+exit 0
+"#).unwrap();
+        let _ = Command::new("chmod").args(["+x", bin.join("hyprctl").to_str().unwrap()]).status();
+        let log = scratch.path().join("hypr.log");
+        let run = |provider: &str, eval: &str| {
+            fs::write(&log, "").unwrap();
+            let out = Command::new("bash").arg(&script).arg("--apply").arg(&canon)
+                .env("HOME", &home)
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+                .env_remove("SHADER_DESK_HYPR_MODE")
+                .env_remove("XDG_CONFIG_HOME")
+                .env("FAKE_PROVIDER", provider)
+                .env("FAKE_EVAL", eval)
+                .env("HYPRCTL_LOG", &log)
+                .output().unwrap();
+            (out.status.success(), fs::read_to_string(&log).unwrap(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let keyword_set = format!("keyword decoration:screen_shader {canon}");
+
+        // configProvider: lua -> eval only.
+        let (ok, rec, err) = run("lua", "ok");
+        assert!(ok, "{err}");
+        assert!(rec.lines().any(|l| l.starts_with("eval hl.config(")), "{rec}");
+        assert!(!rec.lines().any(|l| l == keyword_set), "{rec}");
+
+        // No status line, no hyprland.lua: keyword answers "unknown request" (exit 0),
+        // so the hook falls back to eval instead of reporting success.
+        let (ok, rec, err) = run("", "ok");
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = rec.lines().collect();
+        let k = lines.iter().position(|l| *l == keyword_set).expect(&rec);
+        assert!(lines[k + 1..].iter().any(|l| l.starts_with("eval hl.config(")), "{rec}");
+
+        // Nothing accepts the request: the hook must fail.
+        let (ok, rec, err) = run("", "unknown");
+        assert!(!ok, "{rec}");
+        assert!(err.contains("unknown request"), "{err}");
+
+        // No status line but a Lua config on disk: eval first, keyword never sent.
+        fs::write(home.join(".config/hypr/hyprland.lua"), b"-- lua\n").unwrap();
+        let (ok, rec, err) = run("", "ok");
+        assert!(ok, "{err}");
+        assert!(!rec.lines().any(|l| l == keyword_set), "{rec}");
+        assert!(rec.lines().any(|l| l.starts_with("eval hl.config(")), "{rec}");
     }
 
     fn canon_display(path: &Path) -> String {

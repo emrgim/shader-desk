@@ -57,13 +57,31 @@ hypr_mode() {
     keyword|legacy) printf '%s\n' keyword; return ;;
     lua|eval) printf '%s\n' lua; return ;;
   esac
-  local probe
+  # Hyprland 0.57+ reports the config provider. On 0.57 the no-value keyword
+  # probe says "Not enough arguments" on a Lua config too, so it is only a
+  # fallback. Neither call changes the shader.
+  local status provider probe
+  status=$(hyprctl status 2>&1 || true)
+  provider=$(printf '%s\n' "$status" | sed -n 's/^[[:space:]]*configProvider:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)
+  if [[ -n $provider ]]; then
+    if [[ ${provider,,} == lua ]]; then
+      printf '%s\n' lua
+    else
+      printf '%s\n' keyword
+    fi
+    return
+  fi
   probe=$(hyprctl keyword decoration:screen_shader 2>&1 || true)
-  if [[ $probe == *non-legacy* || $probe == *"Use eval"* ]]; then
+  if [[ $probe == *non-legacy* || $probe == *"Use eval"* || -f ${XDG_CONFIG_HOME:-${HOME:-}/.config}/hypr/hyprland.lua ]]; then
     printf '%s\n' lua
   else
     printf '%s\n' keyword
   fi
+}
+
+# hyprctl exits 0 for a request it does not run ("unknown request").
+hyprctl_rejected() {
+  [[ $1 == *"unknown request"* || $1 == *non-legacy* || $1 == *"Use eval"* ]]
 }
 
 # Prints the canonical path, or nothing for Off. Nonzero when refused.
@@ -102,16 +120,33 @@ validate_shader() {
   return 1
 }
 
-set_screen_shader() {
-  local path=$1 mode lit code
-  mode=$(hypr_mode)
+screen_shader_request() {
+  local mode=$1 path=$2 lit code
   if [[ $mode == lua ]]; then
     lit=$(lua_long_bracket "$path") || return 1
     printf -v code 'hl.config({ decoration = { screen_shader = %s } })' "$lit"
-    hyprctl eval "$code"
+    hyprctl eval "$code" 2>&1
     return
   fi
-  hyprctl keyword decoration:screen_shader "$path"
+  hyprctl keyword decoration:screen_shader "$path" 2>&1
+}
+
+# The detected request first; when hyprctl rejects it (nonzero exit, or an
+# "unknown request" reply with exit 0) the other request once. Nonzero when
+# neither was accepted.
+set_screen_shader() {
+  local path=$1 mode reply status
+  mode=$(hypr_mode)
+  for mode in "$mode" "$( [[ $mode == lua ]] && echo keyword || echo lua )"; do
+    reply=$(screen_shader_request "$mode" "$path")
+    status=$?
+    [[ -n $reply ]] && printf '%s\n' "$reply"
+    if (( status == 0 )) && ! hyprctl_rejected "$reply"; then
+      return 0
+    fi
+    echo "shader-desk: hyprctl $mode was rejected: ${reply:-exit $status}" >&2
+  done
+  return 1
 }
 
 dispatch() {
